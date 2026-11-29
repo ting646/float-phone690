@@ -618,6 +618,10 @@ export function MascotFloat() {
   const [nineSliceCalibration, setNineSliceCalibration] = useState<NineSliceCalibrationEventDetail | null>(null);
   const [diyWidgetPreview, setDiyWidgetPreview] = useState<DiyWidgetPreviewRequest | null>(null);
   const [activeMascotMessageIndex, setActiveMascotMessageIndex] = useState<number | null>(null);
+  const [expandedToolIndices, setExpandedToolIndices] = useState<Record<number, boolean>>({});
+  const toggleToolExpand = useCallback((idx: number) => {
+    setExpandedToolIndices((prev) => ({ ...prev, [idx]: !prev[idx] }));
+  }, []);
   const msgLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const msgLongPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const msgLongPressTriggeredRef = useRef(false);
@@ -985,6 +989,8 @@ export function MascotFloat() {
       const success = msg.toolSuccess === true;
       const label = msg.displayText || msg.text || msg.toolDisplayName || msg.toolName || "工具";
       const shownName = msg.toolDisplayName || msg.toolName || "工具";
+      const isExpanded = !!expandedToolIndices[rawIndex];
+      const hasDetail = !running && label.length > 0;
       return (
         <article
           key={`${rawIndex}-${msg.createdAt || ""}`}
@@ -1005,15 +1011,37 @@ export function MascotFloat() {
           {...(activeMascotMessageIndex === rawIndex ? { "data-active": "1" } : {})}
         >
           {renderMascotMessageMenu(rawIndex)}
-          <div className="mascot-tool-step-main">
+          <div
+            className="mascot-tool-step-main"
+            style={hasDetail ? { cursor: "pointer" } : undefined}
+            onClick={() => hasDetail && toggleToolExpand(rawIndex)}
+          >
             <span className="mascot-tool-step-icon" aria-hidden="true">
               {running ? "◌" : success ? "✓" : "✗"}
             </span>
             <span className="mascot-tool-step-name">{shownName}</span>
-            {!running && (
+            {!running && !isExpanded && (
               <span className="mascot-tool-step-result" title={label}>{label.slice(0, 80)}{label.length > 80 ? "…" : ""}</span>
             )}
+            {hasDetail && (
+              <span style={{ marginLeft: "auto", opacity: 0.6, fontSize: 10 }}>{isExpanded ? "▲" : "▼"}</span>
+            )}
           </div>
+          {isExpanded && hasDetail && (
+            <div style={{ marginTop: 4, padding: "6px 8px", borderRadius: 6, background: "rgba(0,0,0,0.22)", whiteSpace: "pre-wrap", wordBreak: "break-word", color: "rgba(255,255,255,0.78)" }}>
+              <div>{label}</div>
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+                <button
+                  type="button"
+                  onClick={(e) => { e.stopPropagation(); toggleToolExpand(rawIndex); }}
+                  style={{ border: "1px solid rgba(255,255,255,0.18)", background: "rgba(255,255,255,0.08)", color: "#fff", borderRadius: 999, padding: "2px 10px", fontSize: 11, cursor: "pointer" }}
+                  aria-label="关闭详情"
+                >
+                  ✕ 关闭
+                </button>
+              </div>
+            </div>
+          )}
           {msg.images && msg.images.length > 0 && (
             <div className="mascot-tool-step-images">
               {msg.images.map((ref, idx) => {

@@ -527,19 +527,44 @@ async function runMixGeneration(
     const meta = { characterName: working.charName, userName: working.userName || "你" };
     // skipTimestampStrip：特调是"所见即模型所写"，不走聊天那套幻觉时间戳剥离——
     // 那个剥离器在流式时会扣住尾部 64 字等括号闭合，机括的末尾标记行会整行压在里面不出来
-    const llmOptions = { appId: MIX_PROMPT_APP_ID, appTags: MIX_PROMPT_TAGS, skipOutputRegex: true, skipTimestampStrip: true, signal };
+    const llmOptions = { appId: MIX_PROMPT_APP_ID, appTags: MIX_PROMPT_TAGS, skipOutputRegex: true, skipTimestampStrip: true, signal, idleMs: 180_000, totalMs: 500_000 };
     let raw: string;
     if (onDelta) {
         let got = false;
+        let partialRaw = "";
         try {
             const streamed = await sendLLMStreamRequest(apiConfig, null, messages, [], meta, llmOptions, {
-                onDelta: (chunk) => { got = true; onDelta(chunk); },
+                onDelta: (chunk) => { got = true; partialRaw += chunk; onDelta(chunk); },
             });
             raw = streamed.content;
         } catch (error) {
-            // 一个字都没来就报错：多半是这条接口不支持 SSE（或者中间有代理把它拆了），
-            // 退回一次性请求重试一遍；已经吐过字再断的话就是真出错了，照常抛出去
-            if (got || (error instanceof Error && signal?.aborted)) throw error;
+            // 回了一半突然断流或中断：把已收到的文本保存为「生成中断」草稿，不白费已流出的字，用户可点开编辑继续
+            if (got && partialRaw.trim()) {
+                const contractTickets = tickets.filter((t) => t.contract.trim());
+                const contractEncores = encores.filter((e) => e.contract?.trim());
+                const filterRules = (active.filter ?? []).flatMap((m) => (m.kind === "filter" ? m.rules : []));
+                const stripped = stripMixReply(partialRaw, contractTickets, contractEncores, filterRules);
+                const draftTurn: MixTurn = {
+                    id: createMixId("mixturn"),
+                    role: "assistant",
+                    text: (stripped.text || partialRaw.trim()) + "\n\n【生成中断 · 草稿】",
+                    rawText: partialRaw,
+                    ticketRaw: stripped.ticketBlocks[0]?.raw,
+                    encoreRaw: stripped.encoreBlocks[0]?.raw,
+                    ticketRaws: stripped.ticketBlocks.length ? stripped.ticketBlocks : undefined,
+                    encoreRaws: stripped.encoreBlocks.length ? stripped.encoreBlocks : undefined,
+                    state: working.state,
+                    mechanismStore: working.mechanismStore,
+                    createdAt: Date.now(),
+                };
+                saveMixSession({
+                    ...working,
+                    turns: trimMixStoreSnapshots([...working.turns, draftTurn]),
+                });
+            }
+            // 一个字都没来且是断流看门狗/用户中止：直接抛给 UI 提示；其他首包协议错误退回一次性请求重试
+            const isWatchdogAbort = error instanceof Error && /流式回复中断|流式回复超时/.test(error.message);
+            if (got || isWatchdogAbort || (error instanceof Error && signal?.aborted)) throw error;
             raw = await sendLLMRequest(apiConfig, null, messages, [], meta, llmOptions);
         }
     } else {

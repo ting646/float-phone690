@@ -24,7 +24,30 @@ import {
     type LlmRequestPayload,
     type LlmToolCall,
 } from "./llm-provider-adapter";
-import { sendLLMToolStreamRequest, type LLMToolRequestResult } from "./chat-engine";
+import { sendLLMToolStreamRequest, StreamIdleWatchdog, type LLMToolRequestResult } from "./chat-engine";
+import { buildMixMaterialBoardPrompt } from "./mixology/material-board";
+
+/** 轮级重试识别正则：断流/超时/网络抖动/503/overloaded 等临时性故障自动重试一次 */
+export const MASCOT_STALL_ERROR_RE = /timeout|timed out|network|fetch failed|rate limit|overloaded|503|流式回复中断|流式回复超时/i;
+
+/** 工具回执 >900 字时在旧轮历史里折叠为 160 字摘要（最新一轮除外，常驻板正文已在 system prompt 中） */
+export function compactToolHistory(history: MascotMsg[]): MascotMsg[] {
+    let lastToolStart = history.length;
+    for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i].role === "tool") {
+            lastToolStart = i;
+        } else if (lastToolStart < history.length) {
+            break;
+        }
+    }
+    return history.map((m, idx) => {
+        if (m.role === "tool" && idx < lastToolStart && m.text && m.text.length > 900) {
+            const summary = `${m.text.slice(0, 160).replace(/\s+/g, " ")}…（历史回执已折叠，共 ${m.text.length} 字；特调材料正文已常驻系统提示词）`;
+            return { ...m, text: summary };
+        }
+        return m;
+    });
+}
 
 function requireMascotApiConfig() {
     const apiConfig = resolveAuxiliaryApiConfig("mascotApiConfigId");
@@ -116,7 +139,7 @@ function collectToolImageRefs(messages: MascotMsg[]): string[] {
  * tool 消息以 user 形式回传，连续的 tool 消息会合并成一个 <action_result> 集合，
  * 末尾附加引导文本（和 chat-engine 的 formatToolResults 风格一致） */
 function historyToTextMessages(history: MascotMsg[]): TextHistoryMessage[] {
-    const recent = history.slice(-40);
+    const recent = compactToolHistory(history.slice(-40));
     const out: TextHistoryMessage[] = [];
     let toolBuffer: MascotMsg[] = [];
 
@@ -237,7 +260,7 @@ async function historyToTextMessagesMultipart(history: MascotMsg[]): Promise<Llm
 /** 将小卷的历史消息转为 LlmRequestMessage（原生协议，含 tool call/result 还原） */
 async function historyToNativeMessages(history: MascotMsg[]): Promise<LlmRequestMessage[]> {
     const out: LlmRequestMessage[] = [];
-    const recent = history.slice(-40);
+    const recent = compactToolHistory(history.slice(-40));
     for (const m of recent) {
         if (m.role === "user") {
             // 用户消息：含图片时构造多模态 content 数组（text + image_url parts）
@@ -406,13 +429,9 @@ async function streamMascotProviderRequest(
         onReasoningDelta?: (text: string) => void | Promise<void>;
     },
 ): Promise<{ content: string; reasoning: string; rawResponse: string }> {
-    const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
-    const abortHandler = () => llmAbort.abort();
-    if (options?.signal) {
-        if (options.signal.aborted) llmAbort.abort();
-        else options.signal.addEventListener("abort", abortHandler);
-    }
+    const idleMs = 180_000;
+    const totalMs = 500_000;
+    const watchdog = new StreamIdleWatchdog({ totalMs, idleMs, signal: options?.signal });
 
     let rawResponse = "";
     let content = "";
@@ -423,10 +442,11 @@ async function streamMascotProviderRequest(
             method: "POST",
             headers: request.headers,
             body: JSON.stringify(request.body),
-            signal: llmAbort.signal,
+            signal: watchdog.signal,
         });
         if (!response.ok) throw new Error(`API Stream ${response.status}: ${await response.text()}`);
         if (!response.body) throw new Error("流式响应没有 body。");
+        watchdog.touch(idleMs);
 
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -462,6 +482,7 @@ async function streamMascotProviderRequest(
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            watchdog.touch(idleMs);
             buffer += decoder.decode(value, { stream: true });
             const parsed = parseSseEvents(buffer);
             buffer = parsed.rest;
@@ -473,9 +494,17 @@ async function streamMascotProviderRequest(
         if (buffer.trim()) await handleEvent(buffer);
 
         return { content: stripHallucinatedTimestamps(content), reasoning, rawResponse };
+    } catch (error) {
+        if (watchdog.timedOut && !options?.signal?.aborted) {
+            watchdog.dispose();
+            if (watchdog.idleTimedOut) {
+                throw new Error(`AI 流式回复中断（${Math.round(idleMs / 1000)} 秒没有收到数据），请重试`);
+            }
+            throw new Error(`AI 流式回复超时（${Math.round(totalMs / 1000)} 秒），请重试`);
+        }
+        throw error;
     } finally {
-        clearTimeout(llmTimeout);
-        if (options?.signal) options.signal.removeEventListener("abort", abortHandler);
+        watchdog.dispose();
     }
 }
 
@@ -526,11 +555,13 @@ async function callMascotText(
     // 构造系统提示词。
     // 套件详细说明（usageGuide）不在这里注入：当 LLM 调用 [获取指令:套件名] 时
     // 由 agent loop 作为 tool 消息加入到 history，自然驻留在上下文里。
+    const boardPrompt = buildMixMaterialBoardPrompt();
     const systemPrompt = [
         getMascotPersonaPrompt(),
         await loadMascotFeatureKnowledgePrompt(),
         `当前页面：${context.label}（${context.mode}）`,
         buildMascotToolsListPrompt(),
+        ...(boardPrompt ? [boardPrompt] : []),
     ].join("\n\n");
 
     // 仅在该 API 配置开启"图像识别"时才构造 multipart 图片消息；
@@ -601,12 +632,14 @@ async function callMascotNative(
     const tools = getMascotNativeToolDefinitions(expandedPackageIds);
     const nameMap = buildMascotNativeNameMap();
 
+    const boardPrompt = buildMixMaterialBoardPrompt();
     const systemPrompt = [
         getMascotPersonaPrompt(),
         await loadMascotFeatureKnowledgePrompt(),
         `当前页面：${context.label}（${context.mode}）`,
         "你有工具可调。每个套件需要先展开才能看到详细动作；导航工具直接可用。同时最多展开 2 个套件。",
         "重要：调用工具时，回复文本里**不要复述**工具参数的内容（比如不要把 persona 完整文本再写一遍）。回复文本只用一两句话简短说明你在做什么即可，详细内容通过工具参数传递。",
+        ...(boardPrompt ? [boardPrompt] : []),
     ].join("\n\n");
 
     const messages: LlmRequestMessage[] = [
@@ -708,10 +741,25 @@ export async function mascotChatWithTools(
     options?: { signal?: AbortSignal; callbacks?: MascotChatStreamCallbacks },
 ): Promise<MascotToolResponse> {
     const apiConfig = requireMascotApiConfig();
-
     const useNative = !!nativeToolProtocolForConfig(apiConfig);
-    if (useNative) {
-        return await callMascotNative(context, history, expandedPackageIds, { signal: options?.signal, callbacks: options?.callbacks });
+
+    const runOnce = async () => {
+        if (useNative) {
+            return await callMascotNative(context, history, expandedPackageIds, { signal: options?.signal, callbacks: options?.callbacks });
+        }
+        return await callMascotText(context, history, { signal: options?.signal, callbacks: options?.callbacks });
+    };
+
+    try {
+        return await runOnce();
+    } catch (error) {
+        if (options?.signal?.aborted) throw error;
+        const msg = formatErrorMessage(error);
+        // 503/overloaded/网络超时等临时性故障纳入轮级重试，只重试一次；4xx/quota/空内容等确定性错误不重试
+        if (MASCOT_STALL_ERROR_RE.test(msg)) {
+            console.warn("[Mascot] 检测到临时性故障 (503/overloaded/stall)，正在进行轮级自动重试:", msg);
+            return await runOnce();
+        }
+        throw error;
     }
-    return await callMascotText(context, history, { signal: options?.signal, callbacks: options?.callbacks });
 }

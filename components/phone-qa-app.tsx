@@ -224,9 +224,10 @@ function QaCommitCard({ msg }: { msg: QaMsg }) {
 
 // ── 消息渲染 ─────────────────────────────────────────
 
-// 工具调用行：折叠的单行摘要，点开展开参数与结果（Claude Code 风格）
+// 工具调用行：折叠的单行摘要，点开展开参数与结果（Claude Code 风格，底部带 X 关闭按钮）
 function QaToolRow({ tool }: { tool: QaToolStatus }) {
   const [open, setOpen] = useState(false);
+  const toggleExpand = () => setOpen((v) => !v);
   // 「电脑文件 op=send」的结果里带文件卡标记：卡片常显，标记从结果文本中剥离
   const { text: resultText, file } = parseQaFileMarker(tool.result || "");
   const hasDetail = Boolean(tool.detail || resultText);
@@ -236,7 +237,7 @@ function QaToolRow({ tool }: { tool: QaToolStatus }) {
       <button
         type="button"
         className="qa-tool-row-head"
-        onClick={() => hasDetail && setOpen((v) => !v)}
+        onClick={() => hasDetail && toggleExpand()}
         disabled={!hasDetail}
       >
         {tool.running ? <Loader2 size={13} className="qa-spin" /> : <Wrench size={13} />}
@@ -260,6 +261,18 @@ function QaToolRow({ tool }: { tool: QaToolStatus }) {
               <pre className="qa-tool-row-pre">{resultText}</pre>
             </>
           )}
+          <div className="qa-tool-row-footer">
+            <button
+              type="button"
+              className="qa-tool-row-close-btn"
+              onClick={toggleExpand}
+              aria-label="收起工具详情"
+              title="收起"
+            >
+              <X size={13} />
+              <span>收起</span>
+            </button>
+          </div>
         </div>
       )}
       {file && <QaFileCard file={file} />}

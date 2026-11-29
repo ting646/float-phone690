@@ -1043,6 +1043,28 @@ const MIX_UPDATE_MATERIAL_SCHEMA = {
     required: ["id"],
 };
 
+const MIX_PATCH_MATERIAL_SCHEMA = {
+    type: "object",
+    properties: {
+        id: { type: "string", description: "要修改的材料 id（优先用）" },
+        name: { type: "string", description: "材料名（无 id 时用）" },
+        field: { type: "string", description: "要修改的字段名（如 content / profileText / worldText / personality / background / worldview / relations / plot / extra / contract / renderHtml / script / panelHtml / openings）" },
+        openingIndex: { type: "number", description: "当 field='openings' 时指定第几条开场白（从 0 开始，默认 0）" },
+        find: { type: "string", description: "要被替换的原文片段（对照常驻板中的原文）" },
+        replace: { type: "string", description: "替换后的新片段" },
+        all: { type: "boolean", description: "是否替换全部匹配处，默认 false" },
+    },
+    required: ["field", "find", "replace"],
+};
+
+const MIX_ASSEMBLE_WORKING_COPY_SCHEMA = {
+    type: "object",
+    properties: {
+        recipe: { type: "string", description: "特调配方的名字或 id；一次性将该配方所有槽位材料加载至常驻板" },
+    },
+    required: ["recipe"],
+};
+
 const MIX_SAVE_RECIPE_SCHEMA = {
     type: "object",
     properties: {
@@ -1232,8 +1254,10 @@ export const MASCOT_TOOL_PACKAGES: MascotToolPackage[] = [
             { name: "列出酒柜", description: "列出酒柜材料与官方出厂件（含 id/种类/来源），不传 kind 时附配方清单。", parameterSchema: MIX_LIST_CABINET_SCHEMA },
             { name: "读取材料", description: "按 id 或名字读取一件材料的完整字段。导入的他人角色卡正文封存，只回元信息。", parameterSchema: MIX_READ_MATERIAL_SCHEMA },
             { name: "读取制作说明", description: "获取某类材料的完整制作规格（机制约束 + 质量要求 + 字段对照）。新建小票/尾调/机括/带画布的角色卡之前必读。", parameterSchema: MIX_READ_CRAFT_SPEC_SCHEMA },
-            { name: "创建材料", description: "新建一件材料入柜。字段按 kind 取用（见各字段说明），执行器会按类校验并给出精确报错。", parameterSchema: MIX_CREATE_MATERIAL_SCHEMA },
-            { name: "更新材料", description: "增量修改一件自建材料（只传要改的字段）。官方件与导入件不可改。", parameterSchema: MIX_UPDATE_MATERIAL_SCHEMA },
+            { name: "创建材料", description: "新建一件材料入柜。字段按 kind 取用（见各字段说明），执行器会按类校验并给出精确报错。创建后正文自动进入常驻板。", parameterSchema: MIX_CREATE_MATERIAL_SCHEMA },
+            { name: "更新材料", description: "增量修改一件自建材料（只传要改的字段）。官方件与导入件不可改。更新后自动刷新常驻板。", parameterSchema: MIX_UPDATE_MATERIAL_SCHEMA },
+            { name: "改材料片段", description: "按 id + field + find + replace 局部替换材料字段文本，并实时同步更新常驻板（省 token，无需重传整段）。", parameterSchema: MIX_PATCH_MATERIAL_SCHEMA },
+            { name: "装配工作副本", description: "按配方名或 id 一次性把配方里所有材料正文加载到常驻板，后续直接用「改材料片段」或「更新材料」修改，无需逐件读取。", parameterSchema: MIX_ASSEMBLE_WORKING_COPY_SCHEMA },
             { name: "保存配方", description: "把酒柜/官方材料按槽位配成一杯特调（可设生效条件），用户在吧台即可选它开局。", parameterSchema: MIX_SAVE_RECIPE_SCHEMA },
             { name: "列出连接器", description: "列出用户本机的连接器（机括 mix.call 用的外部接口：名字/地址/密钥是否已填）与可用预设。密钥值不会返回。", parameterSchema: MIX_LIST_CONNECTORS_SCHEMA },
             { name: "创建连接器", description: "替用户建一个连接器：传 preset 一键生成（如 MiniMax 语音），或自己给 url/headers/body。密钥留占位，由用户到酒柜「连接器」里填。", parameterSchema: MIX_SAVE_CONNECTOR_SCHEMA },
@@ -1371,6 +1395,8 @@ const MASCOT_NATIVE_TOOL_NAMES: Record<string, string> = {
     "读取制作说明": "mascot_mix_read_craft_spec",
     "创建材料": "mascot_mix_create_material",
     "更新材料": "mascot_mix_update_material",
+    "改材料片段": "mascot_mix_patch_material",
+    "装配工作副本": "mascot_mix_assemble_working_copy",
     "保存配方": "mascot_mix_save_recipe",
     "列出连接器": "mascot_mix_list_connectors",
     "创建连接器": "mascot_mix_save_connector",
@@ -1592,7 +1618,7 @@ export async function executeMascotToolCall(call: ToolCall, ctx: MascotToolConte
             case "移除DIY组件": return await handleRemoveDiyWidget(call.args);
 
             // ─── 独家特调 ───
-            case "列出酒柜": case "读取材料": case "读取制作说明": case "创建材料": case "更新材料": case "保存配方":
+            case "列出酒柜": case "读取材料": case "读取制作说明": case "创建材料": case "更新材料": case "改材料片段": case "装配工作副本": case "保存配方":
             case "列出连接器": case "创建连接器": case "删除连接器": {
                 const mix = await import("./mixology/mascot-tools");
                 switch (call.name) {
@@ -1601,6 +1627,8 @@ export async function executeMascotToolCall(call: ToolCall, ctx: MascotToolConte
                     case "读取制作说明": return mix.mixToolReadCraftSpec(call.args);
                     case "创建材料": return mix.mixToolCreateMaterial(call.args);
                     case "更新材料": return mix.mixToolUpdateMaterial(call.args);
+                    case "改材料片段": return mix.mixToolPatchMaterialField(call.args);
+                    case "装配工作副本": return mix.mixToolAssembleWorkingCopy(call.args);
                     case "列出连接器": return mix.mixToolListConnectors();
                     case "创建连接器": return mix.mixToolSaveConnector(call.args);
                     case "删除连接器": return mix.mixToolDeleteConnector(call.args);

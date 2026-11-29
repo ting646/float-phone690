@@ -468,6 +468,10 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
     const [initialScrollReady, setInitialScrollReady] = useState(false);
     const [visibleMascotMessageCount, setVisibleMascotMessageCount] = useState(MASCOT_INITIAL_VISIBLE_MESSAGE_COUNT);
     const [activeMascotMessageIndex, setActiveMascotMessageIndex] = useState<number | null>(null);
+    const [expandedToolIndices, setExpandedToolIndices] = useState<Record<number, boolean>>({});
+    const toggleToolExpand = useCallback((idx: number) => {
+        setExpandedToolIndices((prev) => ({ ...prev, [idx]: !prev[idx] }));
+    }, []);
     const [contextMenuAnchor, setContextMenuAnchor] = useState<ContextMenuAnchor | null>(null);
     const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
     const [enterToSendEnabled, setEnterToSendEnabled] = useState(() => loadChatAppSettings().enterToSendEnabled === true);
@@ -1037,6 +1041,8 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                         const label = msg.displayText || msg.text || msg.toolDisplayName || msg.toolName || "工具";
                         const shownName = msg.toolDisplayName || msg.toolName || "工具";
                         const running = msg.toolSuccess === undefined;
+                        const isExpanded = !!expandedToolIndices[rawIndex];
+                        const hasDetail = !running && label.length > 0;
                         const toolSummary = running
                             ? `正在调用 ${shownName}…`
                             : `${shownName}${label && label !== shownName ? `：${label.slice(0, 80)}${label.length > 80 ? "…" : ""}` : ""}`;
@@ -1044,6 +1050,7 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                             <div key={`${rawIndex}-${msg.createdAt || ""}`} className="chat-msg-wrapper" data-role="system">
                                 <div
                                     className="mascot-tool-result-card"
+                                    style={isExpanded ? { maxWidth: "min(92%, 340px)" } : undefined}
                                     onPointerDown={(event) => handleMascotMessagePointerDown(event, rawIndex)}
                                     onPointerUp={handleMascotMessagePointerUp}
                                     onPointerCancel={cancelMascotLongPress}
@@ -1057,9 +1064,31 @@ export function MascotChatRoom({ onBack, onDeleted }: MascotChatRoomProps) {
                                     {...(activeMascotMessageIndex === rawIndex ? { "data-active": "" } : {})}
                                 >
                                     {renderMascotContextMenu(rawIndex, msg.role)}
-                                    <div className="chat-sys-msg relative truncate" title={label}>
-                                        {toolSummary}
+                                    <div
+                                        className="chat-sys-msg relative truncate"
+                                        title={label}
+                                        onClick={() => hasDetail && toggleToolExpand(rawIndex)}
+                                    >
+                                        {toolSummary} {hasDetail ? (isExpanded ? "▲" : "▼") : ""}
                                     </div>
+                                    {isExpanded && hasDetail && (
+                                        <div
+                                            className="chat-sys-msg"
+                                            style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", textAlign: "left", width: "100%", padding: "8px 10px" }}
+                                        >
+                                            <div>{label}</div>
+                                            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => { e.stopPropagation(); toggleToolExpand(rawIndex); }}
+                                                    style={{ border: "1px solid currentColor", background: "transparent", borderRadius: 999, padding: "2px 10px", fontSize: 11, cursor: "pointer", opacity: 0.85 }}
+                                                    aria-label="关闭工具详情"
+                                                >
+                                                    ✕ 关闭
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
                                     {renderImages(msg)}
                                 </div>
                             </div>

@@ -45,6 +45,8 @@ import { MIX_CONNECTOR_KEY_PLACEHOLDER, MIX_CONNECTOR_PRESETS, parseMixConnector
 import { buildMixCraftSpec } from "./crafting-guides";
 import { isMixCardFreeform, MIX_CARD_FIELD_KEYS, normalizeMixCardProfile } from "./card-freeform";
 import { normalizePartCondition } from "./hall-parts";
+import { getPinnedMaterial, pinMixMaterial } from "./material-board";
+import { resolveMixRecipeMaterials } from "./storage";
 
 /** 写库成功后通知已打开的特调 App 重读列表，否则界面要等用户自己操作才刷新 */
 function broadcastCabinetUpdated(): void {
@@ -186,7 +188,24 @@ export function mixToolReadMaterial(args: Record<string, unknown>): ToolResult {
             data: `[${r.ok.id}] 角色卡「${r.ok.name}」是从酒材页入柜的他人作品，正文封存（与酒柜界面同规矩），不可读取或修改。${r.ok.hook ? `\n一句话介绍：${r.ok.hook}` : ""}`,
         };
     }
-    return { name: NAME, success: true, data: describeMaterial(r.ok) };
+    const mode = typeof args.mode === "string" ? args.mode.trim() : "full";
+    if (mode === "full" && args.force !== true) {
+        const pinned = getPinnedMaterial(r.ok.id);
+        if (pinned) {
+            return {
+                name: NAME,
+                success: true,
+                data: `⚠️ 这件材料「${r.ok.name}」(${r.ok.id}) 已经在常驻板里了，不用重读！正文已常驻本轮系统提示词，请直接用「改材料片段」或「更新材料」按 id + field 修改。`,
+            };
+        }
+    }
+    const contentText = describeMaterial(r.ok);
+    pinMixMaterial(r.ok.id, r.ok.kind, r.ok.name, contentText);
+    return {
+        name: NAME,
+        success: true,
+        data: `${contentText}\n\n（正文已常驻本轮系统提示词，接着改不用再读）`,
+    };
 }
 
 // ── 读取制作说明 ─────────────────────────────────────
@@ -503,11 +522,13 @@ export function mixToolCreateMaterial(args: Record<string, unknown>): ToolResult
     const invalid = validateMaterial(material, kind);
     if (invalid) return { name: NAME, success: false, error: invalid };
 
-    saveMixMaterial(material as unknown as MixMaterial);
+    const savedMat = material as unknown as MixMaterial;
+    saveMixMaterial(savedMat);
+    pinMixMaterial(savedMat.id, savedMat.kind, savedMat.name, describeMaterial(savedMat));
     broadcastCabinetUpdated();
     return {
         name: NAME, success: true,
-        data: `已把${MIX_KIND_LABELS[kind]}「${name}」放进酒柜（id: ${material.id}）。用户可在独家特调 App 的酒柜里查看详情与效果预览，然后去吧台配成特调开局。${qualityHints(material, kind)}`,
+        data: `已把${MIX_KIND_LABELS[kind]}「${name}」放进酒柜（id: ${material.id}）。用户可在独家特调 App 的酒柜里查看详情与效果预览，然后去吧台配成特调开局。（正文已常驻本轮系统提示词，接着改不用再读）${qualityHints(material, kind)}`,
     };
 }
 
@@ -555,9 +576,101 @@ export function mixToolUpdateMaterial(args: Record<string, unknown>): ToolResult
     const invalid = validateMaterial(next, existing.kind);
     if (invalid) return { name: NAME, success: false, error: invalid };
 
-    saveMixMaterial(next as unknown as MixMaterial);
+    const savedMat = next as unknown as MixMaterial;
+    saveMixMaterial(savedMat);
+    pinMixMaterial(savedMat.id, savedMat.kind, savedMat.name, describeMaterial(savedMat));
     broadcastCabinetUpdated();
-    return { name: NAME, success: true, data: `已更新${MIX_KIND_LABELS[existing.kind]}「${next.name}」的：${[...new Set(changed)].join("、")}。${qualityHints(next, existing.kind)}` };
+    return {
+        name: NAME,
+        success: true,
+        data: `已更新${MIX_KIND_LABELS[existing.kind]}「${next.name}」的：${[...new Set(changed)].join("、")}。（正文已常驻本轮系统提示词，接着改不用再读）${qualityHints(next, existing.kind)}`,
+    };
+}
+
+/** 改材料片段：按 id + field + find + replace 局部替换材料字段文本并自动更新常驻板 */
+export function mixToolPatchMaterialField(args: Record<string, unknown>): ToolResult {
+    const NAME = "改材料片段";
+    const r = findMaterial(args);
+    if (!r.ok) return { name: NAME, success: false, error: r.err };
+    const existing = r.ok;
+    if (isMixBuiltinId(existing.id)) return { name: NAME, success: false, error: "官方出厂件不可修改。" };
+    if (existing.imported) return { name: NAME, success: false, error: "入柜导入的他人作品不可修改。" };
+
+    const field = text(args.field).trim();
+    const find = text(args.find);
+    const replace = text(args.replace);
+    const replaceAll = args.all === true;
+    if (!field) return { name: NAME, success: false, error: "请传要修改的字段名 field（如 content / profileText / worldText / contract / renderHtml / script / openings 等）。" };
+    if (!find) return { name: NAME, success: false, error: "请传要查找的原片段 find。" };
+
+    const next: Record<string, unknown> = { ...existing };
+    if (field === "openings" && Array.isArray(next.openings)) {
+        const index = typeof args.openingIndex === "number" ? args.openingIndex : 0;
+        const openings = [...(next.openings as string[])];
+        if (index < 0 || index >= openings.length) {
+            return { name: NAME, success: false, error: `openingIndex ${index} 越界（共 ${openings.length} 条开场白）。` };
+        }
+        const source = openings[index] ?? "";
+        if (!source.includes(find)) {
+            return { name: NAME, success: false, error: `在 openings[${index}] 中未找到指定片段 find。请对照常驻板中的原文。` };
+        }
+        openings[index] = replaceAll ? source.split(find).join(replace) : source.replace(find, replace);
+        next.openings = openings;
+    } else {
+        const currentVal = next[field];
+        if (typeof currentVal !== "string") {
+            return { name: NAME, success: false, error: `字段 ${field} 当前不是字符串或为空，无法按片段替换，请用 更新材料 直接写入。` };
+        }
+        if (!currentVal.includes(find)) {
+            return { name: NAME, success: false, error: `在字段 ${field} 中未找到指定片段 find。请对照常驻板中的原文。` };
+        }
+        next[field] = replaceAll ? currentVal.split(find).join(replace) : currentVal.replace(find, replace);
+    }
+
+    const savedMat = next as unknown as MixMaterial;
+    saveMixMaterial(savedMat);
+    pinMixMaterial(savedMat.id, savedMat.kind, savedMat.name, describeMaterial(savedMat));
+    broadcastCabinetUpdated();
+    return {
+        name: NAME,
+        success: true,
+        data: `已修改${MIX_KIND_LABELS[existing.kind]}「${savedMat.name}」的 ${field} 片段（正文已同步更新至常驻板，接着改不用再读）。`,
+    };
+}
+
+/** 装配工作副本：一次性把配方里所有材料加载到常驻板 */
+export function mixToolAssembleWorkingCopy(args: Record<string, unknown>): ToolResult {
+    const NAME = "装配工作副本";
+    const ref = text(args.recipe || args.name || args.id).trim();
+    if (!ref) return { name: NAME, success: false, error: "请传配方名称或 id（参数 recipe）。" };
+    const recipes = loadMixRecipes();
+    const target = recipes.find((r) => r.id === ref || r.name === ref)
+        ?? recipes.find((r) => r.name.includes(ref));
+    if (!target) {
+        return {
+            name: NAME,
+            success: false,
+            error: `找不到配方「${ref}」。当前已有配方：${recipes.map((r) => `「${r.name}」(${r.id})`).join("、") || "（无）"}`,
+        };
+    }
+    const { materials } = resolveMixRecipeMaterials(target);
+    const loadedNames: string[] = [];
+    const seenIds = new Set<string>();
+    for (const kind of MIX_SLOT_ORDER) {
+        const list = materials[kind] ?? [];
+        for (const mat of list) {
+            if (!mat || seenIds.has(mat.id) || isSealed(mat)) continue;
+            seenIds.add(mat.id);
+            const desc = describeMaterial(mat);
+            pinMixMaterial(mat.id, mat.kind, mat.name, desc);
+            loadedNames.push(`${MIX_KIND_LABELS[mat.kind]}「${mat.name}」(${mat.id})`);
+        }
+    }
+    return {
+        name: NAME,
+        success: true,
+        data: `已装配配方「${target.name}」的工作副本，共将 ${loadedNames.length} 件材料加载至常驻板：${loadedNames.join("、")}。\n正文已全部常驻本轮系统提示词，后续可直接用「改材料片段」或「更新材料」实时写回，无需再逐件读取。`,
+    };
 }
 
 // ── 保存配方 ─────────────────────────────────────────

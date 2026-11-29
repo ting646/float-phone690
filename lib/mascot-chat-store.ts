@@ -17,6 +17,7 @@ import {
     type MascotToolContext,
 } from "./mascot-tools";
 import { isMascotPanelOpen } from "./mascot-state";
+import { recordTaskAction, resetTaskLedger, settleTaskBilling, summarizeTaskLedger } from "./mascot-task-ledger";
 
 const MASCOT_DB_NAME = "AiPhoneMascotDB";
 const MASCOT_DB_VERSION = 2;
@@ -520,6 +521,8 @@ export async function generateMascotReply({
     const controller = new AbortController();
     abortController = controller;
     let expandedPackageIds = loadExpandedPackages();
+    resetTaskLedger();
+    let executedRounds = 0;
     // 每次用户发送消息就是一次独立任务；最多 8 轮工具调用共享同一备份集合。
     const toolCtx: MascotToolContext = {
         pageContext: context,
@@ -529,6 +532,7 @@ export async function generateMascotReply({
 
     try {
         for (let round = 0; round < MAX_ROUNDS; round += 1) {
+            executedRounds = round + 1;
             if (abortRequested) break;
 
             let streamedDisplay = "";
@@ -674,7 +678,10 @@ export async function generateMascotReply({
                     // 复用同一上下文，确保多轮工具调用共享角色备份状态。
                     toolCtx.history = workingMessages;
                     const result = await executeMascotToolCall(call, toolCtx);
-                    if (result.success) mascotFillField({ field: call.name, value: result.data || "" });
+                    if (result.success) {
+                        recordTaskAction(call.name);
+                        mascotFillField({ field: call.name, value: result.data || "" });
+                    }
 
                     const resultText = result.success ? (result.data || "完成") : (result.error || "未知错误");
                     const updated = [...workingMessages];
@@ -699,11 +706,15 @@ export async function generateMascotReply({
             break;
         }
 
+        const taskSummary = summarizeTaskLedger();
+        const billing = settleTaskBilling({ rounds: executedRounds }, taskSummary);
+
         if (abortRequested) {
             publishMessages([...workingMessages, { role: "user", text: "[用户中止了操作]", hidden: false, createdAt: new Date().toISOString() }]);
         }
         if (!isMascotPanelOpen() && typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("global-notice", { detail: abortRequested ? "操作已中止" : "AI助手已完成操作 ✓" }));
+            const doneNotice = taskSummary ? `AI助手已完成操作 ✓（${billing.note}）` : "AI助手已完成操作 ✓";
+            window.dispatchEvent(new CustomEvent("global-notice", { detail: abortRequested ? "操作已中止" : doneNotice }));
         }
     } catch (err) {
         if ((err as Error).name !== "AbortError" && !abortRequested) {
